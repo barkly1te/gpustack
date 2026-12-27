@@ -1,12 +1,15 @@
 from datetime import datetime
 from enum import Enum
-from typing import Dict, Optional, ClassVar, List, Literal
+from typing import Any, Dict, Optional, ClassVar, List, Literal
+from uuid import uuid4
 
 from pydantic import (
     ConfigDict,
     BaseModel,
     AliasChoices,
     Field as PField,
+    field_validator,
+    model_validator,
 )
 from sqlalchemy import UniqueConstraint, Column, Integer, ForeignKey
 from sqlmodel import SQLModel, Field
@@ -57,6 +60,14 @@ class GPUInstancePort(BaseModel):
     e.g. {"token": "..."} for JupyterLab. Server-side presentation metadata
     only; stripped before submitting the worker CR.
     """
+
+
+_ENVIRONMENT_ID = "GPUSTACK_ENVIRONMENT_ID"
+_RUN_ID = "GPUSTACK_RUN_ID"
+
+
+def _reserved_env(name: str) -> bool:
+    return name.partition("=")[0].strip().upper() in (_ENVIRONMENT_ID, _RUN_ID)
 
 
 class GPUInstanceEnvVar(BaseModel):
@@ -632,6 +643,7 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
     """
 
     __tablename__ = 'gpu_instances'
+    __immutable_fields__ = ('environment_id', 'run_id')
     __table_args__ = (
         # Enforce unique constraint on (owner_principal_id, name) to ensure
         # each principal can only have one key with a given name.
@@ -644,6 +656,14 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
         ),
     )
     id: Optional[int] = Field(default=None, primary_key=True)
+
+    # Created in the instance INSERT. Only a new start may replace run_id.
+    environment_id: str = Field(
+        default_factory=lambda: uuid4().hex, max_length=32, unique=True, index=True
+    )
+    run_id: str = Field(
+        default_factory=lambda: uuid4().hex, max_length=32, unique=True, index=True
+    )
 
     # Record the cluster where the GPU instance is running for auditing and management purposes.
     cluster_id: Optional[int] = Field(
@@ -802,6 +822,15 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
         """
         spec = self.spec.model_dump(by_alias=True, exclude_none=True)
 
+        # Inject only on the wire, including rebuilds and the un-stop patch.
+        # Legacy rows may already contain untrusted entries under these names.
+        spec["env"] = [
+            e for e in spec.get("env", []) if not _reserved_env(e["name"])
+        ] + [
+            {"name": _ENVIRONMENT_ID, "value": self.environment_id},
+            {"name": _RUN_ID, "value": self.run_id},
+        ]
+
         for port in spec.get("ports") or []:
             port.pop("accessParams", None)
 
@@ -825,6 +854,17 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
                 "labels": {KUBERES_INSTANCE_ID_LABEL: str(self.id)},
             },
             "spec": spec,
+        }
+
+    def matches_launch(self, downstream: dict) -> bool:
+        """Do not adopt a same-name CR or observations from a previous boot."""
+        env = (downstream.get("spec") or {}).get("env") or []
+        identity = [
+            (e["name"], e.get("value")) for e in env if _reserved_env(e["name"])
+        ]
+        return len(identity) == 2 and dict(identity) == {
+            _ENVIRONMENT_ID: self.environment_id,
+            _RUN_ID: self.run_id,
         }
 
     def merge_from_kuberes(self, downstream: dict) -> GPUInstanceStatus:
@@ -865,6 +905,35 @@ class GPUInstanceUpdate(GPUInstanceBase):
     ``persistent_volume_id`` FK.
     """
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_identity_fields(cls, data: Any) -> Any:
+        if cls is GPUInstancePublic or not isinstance(data, dict):
+            return data
+        for fields in (data, data.get("spec")):
+            if isinstance(fields, dict) and any(
+                _reserved_env(k)
+                or k.replace("_", "").lower() in ("environmentid", "runid")
+                for k in fields
+                if isinstance(k, str)
+            ):
+                raise ValueError("GPU instance identity is read-only")
+        return data
+
+    @field_validator("spec")
+    @classmethod
+    def reject_reserved_env(
+        cls, spec: Optional[GPUInstanceSpec]
+    ) -> Optional[GPUInstanceSpec]:
+        # Keep stored specs readable even if they predate the reservation.
+        if (
+            cls is not GPUInstancePublic
+            and spec
+            and any(_reserved_env(e.name) for e in spec.env or [])
+        ):
+            raise ValueError("GPU instance identity environment variables are reserved")
+        return spec
+
 
 class GPUInstanceCreate(GPUInstanceUpdate):
     """
@@ -903,6 +972,9 @@ class GPUInstancePublic(GPUInstanceCreate, PublicFields):
         alias_generator=pydantic_camel_case_generator,
         populate_by_name=True,
     )
+
+    environment_id: str = PField(json_schema_extra={"readOnly": True})
+    run_id: str = PField(json_schema_extra={"readOnly": True})
 
     creator_id: Optional[int] = None
     """

@@ -30,10 +30,12 @@ Route → target phase:
     PUT    /{id}/start  → Starting   (only from Stopped)
 """
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Dict, List, Optional, Union
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
@@ -47,6 +49,7 @@ from gpustack.api.exceptions import (
 from gpustack.api.tenant import (
     bypass_tenant_filter,
     tenant_list_conditions,
+    tenant_stream_filter,
     TenantContext,
     assert_cluster_visible,
     assert_org_owned_writable,
@@ -55,6 +58,7 @@ from gpustack.api.tenant import (
 from gpustack.gpu_instances import validate_k8s_object_name
 from gpustack.gpu_instances.placeholders import substitute_generated_placeholders
 from gpustack.routes.gpu_instance_persistent_volumes import resolve_pv_type_for_ctx
+from gpustack.mixins.immutable import allow_immutable_field_update
 from gpustack.routes.gpu_instances_helper import (
     assert_cluster_gpu_service,
     display_name_label,
@@ -199,38 +203,38 @@ async def create_gpu_instance(
             raise NotFoundException(message=not_found)
         assert_cluster_gpu_service(cluster)
 
-    persistent_volume_id = await _validate_create_obj(session, ctx, create_obj)
-
-    type_snapshot = await _resolve_type_snapshot(
-        session,
-        cluster_id=create_obj.cluster_id,
-        type_name=create_obj.spec.type_,
-    )
-
-    existed = await GPUInstance.exist_by_fields(
-        session=session,
-        fields={
-            "owner_principal_id": create_obj.owner_principal_id,
-            "name": create_obj.name,
-        },
-    )
-    if existed:
-        raise AlreadyExistsException(
-            message=(f"GPU instance with name '{create_obj.name}' already exists."),
+    try:
+        persistent_volume_id = await _validate_create_obj(session, ctx, create_obj)
+        type_snapshot = await _resolve_type_snapshot(
+            session, cluster_id=create_obj.cluster_id, type_name=create_obj.spec.type_
         )
+        source = _build_create_source(
+            create_obj, ctx.user.id, persistent_volume_id, type_snapshot
+        )
+        instance = await GPUInstance.create(session=session, source=source)
+    except SQLAlchemyError as exc:
+        # Two creates can pass the preflight together. Roll back any template
+        # volume too, then classify only an actual owner/name collision as 409.
+        await session.rollback()
+        if isinstance(exc, IntegrityError):
+            await _check_instance_name(session, create_obj)
+        raise InternalServerErrorException(
+            message="Failed to create GPU instance"
+        ) from exc
 
-    source = _build_create_source(
-        create_obj, ctx.user.id, persistent_volume_id, type_snapshot
-    )
-    async with handle_error(
-        message="Failed to create GPU instance",
+    async with handle_error(message="Failed to create GPU instance"):
+        return await _to_public_with_type(session, instance)
+
+
+async def _check_instance_name(session: AsyncSession, obj: GPUInstanceCreate) -> None:
+    # A name is reserved even while deleting. Never return an unrelated
+    # instance as a successful replay just because the names match.
+    if await GPUInstance.exist_by_fields(
+        session=session,
+        fields={"owner_principal_id": obj.owner_principal_id, "name": obj.name},
     ):
-        return await _to_public_with_type(
-            session,
-            await GPUInstance.create(
-                session=session,
-                source=source,
-            ),
+        raise AlreadyExistsException(
+            message=f"GPU instance with name '{obj.name}' already exists."
         )
 
 
@@ -302,8 +306,11 @@ async def start_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     id: int,
+    body: Optional[dict] = None,
 ):
     """Mark the instance for starting."""
+    if body:
+        raise InvalidException(message="Start does not accept instance overrides")
     return await _transition_to_phase(
         session,
         ctx,
@@ -330,9 +337,7 @@ def ensure_writable(obj: GPUInstance, ctx: TenantContext) -> GPUInstance:
 
 
 def is_visible(obj: GPUInstance, ctx: TenantContext) -> bool:
-    if bypass_tenant_filter(ctx):
-        return True
-    return ctx.current_principal_id == obj.owner_principal_id
+    return tenant_stream_filter(ctx, GPUInstance)(obj)
 
 
 @asynccontextmanager
@@ -360,6 +365,7 @@ async def _validate_create_obj(
     """
 
     validate_k8s_object_name(create_obj.name)
+    await _check_instance_name(session, create_obj)
 
     return await _resolve_volume(
         session,
@@ -596,6 +602,8 @@ def _build_create_source(
     # see the same credential.
     substitute_generated_placeholders(create_obj.spec)
     source: dict = create_obj.model_dump()
+    source.pop("environment_id", None)
+    source.pop("run_id", None)
     source["creator_id"] = creator_id
     source["type_snapshot"] = type_snapshot
     if persistent_volume_id is not None:
@@ -739,6 +747,8 @@ async def _transition_to_phase(
         await GPUInstance.one_by_id(
             session=session,
             id=id,
+            for_update=True,
+            refresh=True,
         ),
         ctx,
     )
@@ -753,6 +763,8 @@ async def _transition_to_phase(
                 ),
             )
     elif action == "start":
+        if ret.is_starting():
+            return await _to_public_with_type(session, ret)
         if current_phase not in _START_ALLOWED_FROM:
             raise InvalidException(
                 message=(
@@ -761,11 +773,20 @@ async def _transition_to_phase(
                 ),
             )
 
-    source = _build_update_phase_source(ret, target_phase)
+    if action == "start":
+        # Commit the run and phase together, without reusing old allocations.
+        source = {
+            "status": GPUInstanceStatus(
+                phase=target_phase, namespace=ret.status.namespace
+            ),
+            "run_id": uuid4().hex,
+        }
+        binding = allow_immutable_field_update(ret, "run_id", source["run_id"])
+    else:
+        source = _build_update_phase_source(ret, target_phase)
+        binding = nullcontext()
 
     async with handle_error(message=fail_message):
-        await ret.update(
-            session=session,
-            source=source,
-        )
+        with binding:
+            await ret.update(session=session, source=source)
         return await _to_public_with_type(session, ret)

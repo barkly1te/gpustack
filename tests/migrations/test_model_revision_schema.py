@@ -270,11 +270,13 @@ def v24_migration_config(url=None):
     return config
 
 
-def test_v24_uses_one_revision_after_monitoring():
+def test_single_head_includes_personal_bindings_after_v24():
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
-    assert scripts.get_heads() == ["7db18c6f235a"]
+    head = scripts.get_current_head()
+    chain = scripts.iterate_revisions(head, "b6e37a509d24")
+    assert "7db18c6f235a" in {step.revision for step in chain}
     assert scripts.get_revision("7db18c6f235a").down_revision == "b6e37a509d24"
     assert scripts.get_revision("b6e37a509d24").down_revision == "f8c4a291bd65"
 
@@ -407,6 +409,7 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
 
 def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path):
     from alembic import command
+    from alembic.script import ScriptDirectory
 
     engine = sa.create_engine(f'sqlite:///{tmp_path / "v24.db"}')
     try:
@@ -451,7 +454,7 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
                 connection.execute(
                     sa.text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                == "7db18c6f235a"
+                == ScriptDirectory.from_config(config).get_current_head()
             )
             inspector = sa.inspect(connection)
             assert "router_image_sources" in inspector.get_table_names()

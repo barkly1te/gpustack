@@ -75,7 +75,7 @@ class FakeOps:
         self.read_instance = AsyncMock(
             return_value=read_return, side_effect=read_side_effect
         )
-        self.create_instance = AsyncMock()
+        self.create_instance = AsyncMock(side_effect=lambda body: body)
         self.delete_instance = AsyncMock()
         self.delete_ssh_public_key = AsyncMock()
         self.upsert_ssh_public_key = AsyncMock()
@@ -90,7 +90,13 @@ class FakeOps:
 
 
 def _read(phase, **status):
-    return {"metadata": {"namespace": NAMESPACE}, "status": {"phase": phase, **status}}
+    return {
+        "metadata": {
+            "namespace": NAMESPACE,
+            "labels": {"gpustack.ai/instance-id": "1"},
+        },
+        "status": {"phase": phase, **status},
+    }
 
 
 @pytest_asyncio.fixture
@@ -381,7 +387,9 @@ async def test_starting_holds_while_worker_still_stopped(engine, controller):
 @pytest.mark.asyncio
 async def test_starting_writes_worker_phase_once_up(engine, controller):
     await _seed(engine, phase=GPUInstancePhase.STARTING)
-    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.NOT_READY)))
+    read = (await _get(engine)).convert_to_kuberes()
+    read["status"] = {"phase": GPUInstancePhase.NOT_READY}
+    ops = _with_ops(controller, FakeOps(read_return=read))
 
     await controller._reconcile_instance(1, {})
 
@@ -424,6 +432,49 @@ async def test_starting_reapplies_spec_on_resume(engine, controller):
     ops.start_instance.assert_awaited_once()
     sent_spec = ops.start_instance.await_args.kwargs["spec"]
     assert sent_spec["image"] == "busybox:edited"
+    row = await _get(engine)
+    assert row.is_starting()  # The pre-patch CR does not carry this launch yet.
+    assert row.matches_launch({"spec": sent_spec})
+    await controller._reconcile_instance(1, {})
+    assert ops.start_instance.await_args.kwargs["spec"] == sent_spec
+
+
+@pytest.mark.asyncio
+async def test_never_adopt_same_name_worker_instance(engine, controller):
+    await _seed(engine)
+    ops = _with_ops(controller, FakeOps())
+    other = (await _get(engine)).convert_to_kuberes()
+    other["spec"]["env"][0]["value"] = "other"
+    ops.create_instance = AsyncMock(return_value=other)
+    await controller._reconcile_instance(1, {})
+    assert (await _get(engine)).status.phase == GPUInstancePhase.CREATE_FAILED
+    ops.read_instance.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("labels", [{}, {"gpustack.ai/instance-id": "99"}])
+async def test_start_requires_matching_worker_instance(engine, controller, labels):
+    await _seed(engine, phase=GPUInstancePhase.STARTING)
+    read = _read(GPUInstancePhase.STOPPED)
+    read["metadata"]["labels"] = labels
+    ops = _with_ops(controller, FakeOps(read_return=read))
+    await controller._reconcile_instance(1, {})
+    assert "ownership" in (await _get(engine)).status.phase_message
+    ops.start_instance.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delayed_status_cannot_reopen_start_gate(engine, controller):
+    await _seed(engine, phase=GPUInstancePhase.STARTING)
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        stale = await GPUInstance.one_by_id(s, 1)
+        async with engine.begin() as next_boot:
+            # Another complete lifecycle has arrived back at the same phase.
+            await next_boot.execute(
+                GPUInstance.__table__.update().values(run_id="a" * 32)
+            )
+        await controller._write_status(s, stale, GPUInstanceStatus(phase="Stopped"))
+    assert (await _get(engine)).is_starting()
 
 
 # --- stopping -------------------------------------------------------------- #

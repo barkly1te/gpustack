@@ -714,7 +714,9 @@ class GPUInstanceController:
 
         # Instance CR.
         try:
-            await ops.create_instance(fresh.convert_to_kuberes())
+            created = await ops.create_instance(fresh.convert_to_kuberes())
+            if not fresh.matches_launch(created):
+                raise ValueError("Worker instance belongs to a different launch")
         except Exception as e:
             logger.exception(f"Failed to create worker-side instance for {fresh.name}")
             raise _InstanceAssetsError(
@@ -879,8 +881,17 @@ class GPUInstanceController:
                 return
             self._requeue_after(fresh, self._transitioning_interval)
             return
+        labels = (read.get("metadata") or {}).get("labels") or {}
+        if labels.get(KUBERES_INSTANCE_ID_LABEL) != str(fresh.id):
+            await self._write_phase_message(
+                session,
+                fresh,
+                "Cannot verify worker instance ownership; check the instance ID label",
+            )
+            self._requeue_after(fresh, self._transitioning_interval)
+            return
         try:
-            await ops.start_instance(
+            patched = await ops.start_instance(
                 fresh.name, spec=fresh.convert_to_kuberes()["spec"]
             )
         except Exception:
@@ -891,8 +902,12 @@ class GPUInstanceController:
                 "Failed to start worker-side instance, will retry",
             )
             raise
-        if fresh.merge_from_kuberes(read).phase == self.PHASE_STOPPED:
-            # Worker has not picked up the un-stop yet — hold Starting, re-observe.
+        if (
+            patched is None
+            or not fresh.matches_launch(read)
+            or fresh.merge_from_kuberes(read).phase == self.PHASE_STOPPED
+        ):
+            # Never publish the pre-patch worker status as the new run's status.
             self._requeue_after(fresh, self._transitioning_interval)
             return
         await self._db_update_instance_status(session, fresh, read)
@@ -1454,13 +1469,16 @@ class GPUInstanceController:
     ):
         """Persist ``expected`` onto the row — but only on a real change.
 
-        DELETING is sticky: if /delete landed mid-reconcile the DB now reads
-        DELETING, so a stale non-DELETING status from this pass is dropped;
-        ``session.refresh`` closes the cross-session race. When unchanged and the
+        Serialize only the write-back with lifecycle actions, never the worker
+        request. Drop a result if a different run or phase took over, even if
+        the phase has since cycled back to its original value. When unchanged and the
         row is still transitioning, re-observe via an in-memory requeue instead
         of writing (no DB write, no bus event).
         """
-        await session.refresh(fresh)
+        run_id, phase = fresh.run_id, fresh._phase()
+        await session.refresh(fresh, with_for_update=True)
+        if fresh.run_id != run_id or fresh._phase() != phase:
+            return
         current = fresh.status or GPUInstanceStatus()
         if (
             current.phase == GPUInstancePhase.DELETING

@@ -8,14 +8,26 @@ Exercised directly over a real in-memory sqlite DB with a fake ``ctx``.
 
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import UUID
 import re
 
 import pytest
 import pytest_asyncio
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.api.exceptions import ConflictException, InvalidException
+from gpustack.api.exceptions import (
+    AlreadyExistsException,
+    ConflictException,
+    ForbiddenException,
+    InternalServerErrorException,
+    InvalidException,
+    NotFoundException,
+)
+from gpustack.api.tenant import TenantContext
+from gpustack.schemas.principals import PrincipalType
 from gpustack.routes import gpu_instances as routes
 from gpustack.schemas.clusters import GpuInstanceOptions, K8sOptions
 from gpustack.schemas.gpu_instances import (
@@ -704,3 +716,136 @@ async def test_types_by_snapshot_batches_a_page_into_one_lookup(engine):
 
     assert list(rows) == ["sha1:a10g"]
     assert rows["sha1:a10g"].name == "a10g"
+
+
+def _personal(user_id):
+    return TenantContext(
+        user=SimpleNamespace(id=user_id, kind=PrincipalType.USER),
+        current_principal_id=user_id,
+        current_is_personal_scope=True,
+        is_platform_admin=False,
+        org_role=None,
+        accessible_cluster_ids={2},
+    )
+
+
+@pytest.mark.parametrize("model", [GPUInstanceCreate, GPUInstanceUpdate])
+@pytest.mark.parametrize(
+    "field", ["environment_id", "environmentId", "run_id", "runId"]
+)
+def test_launch_identity_is_not_a_request_field(model, field):
+    payload = {"name": "gi-1", "spec": _ephemeral_spec().model_dump()}
+    with pytest.raises(ValidationError, match="read-only"):
+        model.model_validate({**payload, field: "other"})
+    payload["spec"][field] = "other"
+    with pytest.raises(ValidationError, match="read-only"):
+        model.model_validate(payload)
+
+
+@pytest.mark.parametrize("model", [GPUInstanceCreate, GPUInstanceUpdate])
+@pytest.mark.parametrize("name", ["GPUSTACK_ENVIRONMENT_ID", "GPUSTACK_RUN_ID"])
+def test_launch_env_is_reserved(model, name):
+    spec = _ephemeral_spec().model_dump()
+    spec["env"] = [{"name": "OK", "value": "1"}, {"name": name, "value": "other"}]
+    with pytest.raises(ValidationError, match="reserved"):
+        model.model_validate({"name": "gi-1", "spec": spec})
+
+
+@pytest.mark.asyncio
+async def test_create_identity_retry_and_account_isolation(engine, monkeypatch):
+    cluster = SimpleNamespace(
+        id=2,
+        deleted_at=None,
+        k8s_options=K8sOptions(gpu_instance_options=GpuInstanceOptions()),
+    )
+    monkeypatch.setattr(routes.Cluster, "one_by_id", AsyncMock(return_value=cluster))
+    await _seed_type(engine)
+
+    async def create(user, name):
+        async with AsyncSession(engine, expire_on_commit=False) as s:
+            obj = GPUInstanceCreate(name=name, cluster_id=2, spec=_ephemeral_spec())
+            return await routes.create_gpu_instance(s, _personal(user), obj)
+
+    first = await create(1, "gi-1")
+    other = await create(1, "gi-2")
+    peer = await create(2, "gi-1")
+    rows = [first, other, peer]
+    assert len({r.environment_id for r in rows}) == len({r.run_id for r in rows}) == 3
+    for row in rows:
+        public = row.model_dump(by_alias=True)
+        for field in ("environmentId", "runId"):
+            value = public[field]
+            assert UUID(hex=value).version == 4 and UUID(hex=value).hex == value
+        assert row.spec.env is None
+
+    # A lost response and a competing insert both keep the committed identity.
+    with pytest.raises(AlreadyExistsException):
+        await create(1, "gi-1")
+    monkeypatch.setattr(
+        GPUInstance, "exist_by_fields", AsyncMock(side_effect=[False, True])
+    )
+    with pytest.raises(AlreadyExistsException):
+        await create(1, "gi-1")
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        assert await GPUInstance.count_by_fields(s) == 3
+        found = await routes.get_gpu_instance(s, _personal(1), first.id)
+        assert (found.environment_id, found.run_id) == (
+            first.environment_id,
+            first.run_id,
+        )
+        with pytest.raises(NotFoundException):
+            await routes.get_gpu_instance(s, _personal(2), first.id)
+        with pytest.raises(ForbiddenException):
+            await routes.start_gpu_instance(s, _personal(2), first.id)
+        with pytest.raises(ForbiddenException):
+            await routes.update_gpu_instance(
+                s, _personal(2), first.id, GPUInstanceUpdate()
+            )
+
+
+@pytest.mark.asyncio
+async def test_start_rechecks_locked_state_and_rotates_once(engine, monkeypatch):
+    await _seed(engine, phase=GPUInstancePhase.STOPPED)
+    ctx = _personal(1)
+    async with AsyncSession(engine, expire_on_commit=False) as retry:
+        stale = await GPUInstance.one_by_id(retry, 1)
+        original = stale.run_id
+        async with AsyncSession(engine, expire_on_commit=False) as s:
+            with pytest.raises(InvalidException):
+                await routes.start_gpu_instance(s, ctx, 1, {"environmentId": "other"})
+            started = await routes.start_gpu_instance(s, ctx, 1)
+        assert started.environment_id == stale.environment_id
+        assert started.run_id != original
+        assert started.status.phase == GPUInstancePhase.STARTING
+        assert stale.is_stopped()
+        get = AsyncMock(wraps=retry.get)
+        monkeypatch.setattr(retry, "get", get)
+        repeated = await routes.start_gpu_instance(retry, ctx, 1)
+        assert get.await_args.kwargs["with_for_update"]
+        assert get.await_args.kwargs["populate_existing"]
+        assert repeated.run_id == started.run_id == stale.run_id
+        for key in ("environment_id", "run_id"):
+            with pytest.raises(InvalidException) as exc:
+                await stale.update(retry, source={key: "other"})
+            assert key in exc.value.message
+        await stale.update(retry, source={"status": GPUInstanceStatus(phase="Ready")})
+        with pytest.raises(InvalidException):
+            await routes.start_gpu_instance(retry, ctx, 1)
+        stopped = await routes.stop_gpu_instance(retry, ctx, 1)
+        assert stopped.run_id == started.run_id
+
+
+@pytest.mark.asyncio
+async def test_failed_commit_does_not_advance_run(engine, monkeypatch):
+    await _seed(engine, phase=GPUInstancePhase.STOPPED)
+    before = await _row(engine)
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        monkeypatch.setattr(s, "commit", AsyncMock(side_effect=RuntimeError("failure")))
+        with pytest.raises(InternalServerErrorException):
+            await routes.start_gpu_instance(s, _personal(1), 1)
+    after = await _row(engine)
+    assert after.is_stopped()
+    assert (after.environment_id, after.run_id) == (
+        before.environment_id,
+        before.run_id,
+    )
