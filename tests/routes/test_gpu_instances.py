@@ -206,6 +206,9 @@ async def test_spec_edit_stopped_unchanged_volume_keeps_fk(engine):
         "15.0000000000000000000000000000001Gi",
         "NaN",
         "invalid",
+        "1_5Gi",
+        "15 Gi",
+        " 15Gi",
     ],
 )
 async def test_spec_edit_stopped_rejects_ephemeral_resize(engine, capacity):

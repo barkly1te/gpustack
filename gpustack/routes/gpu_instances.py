@@ -30,6 +30,7 @@ Route → target phase:
     PUT    /{id}/start  → Starting   (only from Stopped)
 """
 
+import re
 from contextlib import asynccontextmanager
 from decimal import DecimalException, Inexact, localcontext
 from typing import Dict, List, Optional, Tuple, Union
@@ -663,6 +664,12 @@ def _build_create_source(
 
 def _same_capacity(original: str, requested: str) -> bool:
     """Compare Kubernetes quantities without rounding either value to bytes."""
+    # Decimal accepts whitespace and digit separators that Kubernetes rejects.
+    if not re.fullmatch(
+        r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|[KMGTPE]i|[numkMGTPE])?",
+        requested,
+    ):
+        return False
     try:
         with localcontext() as ctx:
             # The largest binary suffix (Ei) can add 19 significant digits.
