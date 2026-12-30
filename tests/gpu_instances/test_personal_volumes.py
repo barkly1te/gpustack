@@ -194,3 +194,23 @@ async def test_invalid_database_url_is_redacted(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         await _main()
     assert "private-value" not in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_registration_rechecks_cached_volume_after_delete_starts(db):
+    from gpustack.gpu_instances.personal_volumes import register
+    from gpustack.schemas.gpu_instance_persistent_volumes import PersonalVolumeBinding
+
+    async with AsyncSession(db, expire_on_commit=False) as session:
+        cached = await session.get(Volume, 20)
+        await session.commit()
+        async with AsyncSession(db) as other, other.begin():
+            await other.execute(
+                sa.update(Volume)
+                .where(Volume.id == 20)
+                .values(status={"phase": "Deleting"})
+            )
+        assert not cached.is_deleting()
+        with pytest.raises(ValueError):
+            await register(session, personal(2), 7, 20)
+        assert not await session.get(PersonalVolumeBinding, (2, 7))

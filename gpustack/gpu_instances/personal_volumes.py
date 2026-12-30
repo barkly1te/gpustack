@@ -149,12 +149,24 @@ async def preview(
     )
 
 
+async def lock_candidate(
+    session: AsyncSession, owner: int, volume_id: int
+) -> Optional[Volume]:
+    """Recheck the row under the same lock used to start deletion."""
+    pv = await session.get(
+        Volume, volume_id, with_for_update=True, populate_existing=True
+    )
+    if not pv or pv.owner_principal_id != owner or pv.deleted_at or pv.is_deleting():
+        return None
+    return pv
+
+
 async def register(
     session: AsyncSession, ctx: TenantContext, cluster_id: int, volume_id: Optional[int]
 ) -> None:
     """Reserve an empty workspace or record an explicit choice in the caller's transaction.
 
-    Registration does not protect storage or change release-with-instance flags.
+    Registration does not change release-with-instance flags.
     On IntegrityError roll back and re-read the competing reservation.
     """
     owner = ctx.user.id
@@ -164,10 +176,17 @@ async def register(
         or cluster_id not in ctx.accessible_cluster_ids
     ):
         raise ValueError("Personal scope and cluster access required")
+    if (
+        await session.scalar(_users().where(Principal.id == owner).with_for_update())
+        is None
+    ):
+        raise ValueError("Active personal account required")
     report = await preview(session, owner, cluster_id)
     allowed = {v["id"] for v in report["volumes"]} or {None}
     if report["status"] == "conflict" or volume_id not in allowed:
         raise ValueError("Invalid personal volume choice")
+    if volume_id is not None and not await lock_candidate(session, owner, volume_id):
+        raise ValueError("Volume no longer available")
     session.add(
         Binding(
             owner_principal_id=owner,

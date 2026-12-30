@@ -1615,11 +1615,16 @@ class GPUInstanceController:
         downstream CRs across clusters and hard-deletes the row, waiting on any
         other active instance still sharing the volume. No-op if the PV row is
         already gone or already Deleting."""
-        pv = await GPUInstancePersistentVolume.first_by_fields(
-            session,
-            fields={"owner_principal_id": owner_principal_id, "name": name},
+        pv = await session.scalar(
+            select(GPUInstancePersistentVolume)
+            .where(
+                GPUInstancePersistentVolume.owner_principal_id == owner_principal_id,
+                GPUInstancePersistentVolume.name == name,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
-        if pv is None or pv.is_deleting() or await protected(session, pv):
+        if pv is None or pv.is_deleting() or await protected(session, pv, lock=True):
             return
         base = pv.status or GPUInstancePersistentVolumeStatus()
         updated = base.model_copy(
@@ -1867,6 +1872,11 @@ class _PersistentVolumeFinalizeController:
 
             principal = await Principal.one_by_id(session, row.owner_principal_id)
             if principal is None:
+                if isinstance(row, GPUInstancePersistentVolume) and await protected(
+                    session, row
+                ):
+                    logger.warning("Retaining reserved volume %s without owner", row.id)
+                    return
                 # No principal -> no namespace -> cluster ops are impossible, so
                 # the row can never finalize normally. Hard-delete it rather than
                 # strand it in Deleting forever.

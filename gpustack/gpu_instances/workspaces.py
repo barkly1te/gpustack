@@ -21,7 +21,7 @@ from gpustack.gpu_instances.cluster_apis_util import (
     spec_persistent_volume,
     spec_persistent_volume_type,
 )
-from gpustack.gpu_instances.personal_volumes import _users, preview
+from gpustack.gpu_instances.personal_volumes import _users, lock_candidate, preview
 from gpustack.schemas.clusters import Cluster, is_gpu_service_cluster
 from gpustack.schemas.gpu_instance_persistent_volume_types import (
     GPUInstancePersistentVolumeType as Storage,
@@ -419,7 +419,8 @@ async def provision(session, owner, policy, port):
     if not claim:
         return
     if choice:
-        if not choice.matches(policy, pv, claim["metadata"]["uid"]):
+        pv = await lock_candidate(session, owner, pv.id)
+        if not pv or not choice.matches(policy, pv, claim["metadata"]["uid"]):
             return
         key = (owner, policy.cluster_id)
         slot = await session.get(Binding, key, with_for_update=True)

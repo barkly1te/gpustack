@@ -20,19 +20,29 @@ async def managed_type(session, owner, type_id):
     )
 
 
-async def protected(session, volume):
+async def protected(session, volume, *, lock=False):
     # Keep a confirmed choice safe even if the server restarts without its policy.
-    binding = await session.scalar(
-        select(Binding.cluster_id).where(Binding.persistent_volume_id == volume.id)
-    )
+    query = select(Binding.cluster_id).where(Binding.persistent_volume_id == volume.id)
+    # After waiting for the volume lock, use a current read even at MySQL's
+    # REPEATABLE READ isolation. Finalizer probes don't need to hold this lock.
+    if lock:
+        query = query.with_for_update(read=True)
+    binding = await session.scalar(query)
     return binding is not None or await managed_type(
         session, volume.owner_principal_id, volume.persistent_volume_type_id
     )
 
 
 async def check_user_removal(session, owner):
+    # Serialize account removal with registration before checking for a cascade.
+    await session.scalar(
+        select(Principal.id).where(Principal.id == owner).with_for_update()
+    )
     reserved = await session.scalar(
-        select(Binding.cluster_id).where(Binding.owner_principal_id == owner).limit(1)
+        select(Binding.cluster_id)
+        .where(Binding.owner_principal_id == owner)
+        .limit(1)
+        .with_for_update(read=True)
     )
     policy = configured()
     if reserved is not None or (
@@ -44,6 +54,7 @@ async def check_user_removal(session, owner):
                 Volume.persistent_volume_type_id == policy.type_id,
             )
             .limit(1)
+            .with_for_update(read=True)
         )
     ):
         raise ConflictException(

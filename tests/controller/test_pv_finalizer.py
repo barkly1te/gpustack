@@ -333,10 +333,12 @@ async def test_non_deleting_row_is_noop(engine, controller, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_missing_principal_hard_deletes_row(engine, controller, monkeypatch):
+@pytest.mark.parametrize("bound", [False, True])
+async def test_missing_principal_preserves_reserved_volume(
+    engine, controller, monkeypatch, bound
+):
     # A soft-deleted PV whose owning principal is gone can never run cluster
-    # ops, so the finalizer must hard-delete it instead of stranding it in
-    # Deleting forever.
+    # ops. Retain a binding for review, but reclaim an unreserved orphan.
     async with AsyncSession(engine, expire_on_commit=False) as s:
         s.add(
             GPUInstancePersistentVolume(
@@ -348,13 +350,19 @@ async def test_missing_principal_hard_deletes_row(engine, controller, monkeypatc
                 status=GPUInstancePersistentVolumeStatus(phase="Deleting"),
             )
         )
+        if bound:
+            s.add(
+                PersonalVolumeBinding(
+                    owner_principal_id=404, cluster_id=10, persistent_volume_id=1
+                )
+            )
         await s.commit()
     clusters = AsyncMock(return_value=[])
     monkeypatch.setattr(Cluster, "all_by_fields", clusters)
 
     await controller._finalize(1)
 
-    assert await _get_pv(engine) is None  # hard-deleted, not stranded
+    assert (await _get_pv(engine) is not None) == bound
     clusters.assert_not_awaited()  # short-circuited before cluster enumeration
 
 

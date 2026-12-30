@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from fastapi import Response
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -191,6 +192,49 @@ async def test_explicit_legacy_choice_checks_owner_and_worker_uid(
         assert not list(policy.request_dir.iterdir())
     assert len((await s.exec(select(ws.Volume))).all()) == 3
     ops.create_persistent_volume.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_legacy_volume_starts_deleting_during_claim_check(workspace, monkeypatch):
+    s, policy, _ = workspace
+    s.add(
+        ws.Volume(
+            id=11,
+            owner_principal_id=1,
+            name="old-11",
+            persistent_volume_type_id=4,
+            spec=ws.Spec(type_="nfs"),
+        )
+    )
+    await s.commit()
+    publish(
+        policy.directory / "choice-7-1.json",
+        json.dumps(
+            dict(
+                cluster_id=7,
+                owner_principal_id=1,
+                volume_id=11,
+                volume_name="old-11",
+                volume_type_id=4,
+                pvc_uid="claim-1",
+            )
+        ),
+    )
+
+    async def retiring(ops, pv, storage, create):
+        await s.execute(
+            update(ws.Volume)
+            .where(ws.Volume.id == pv.id)
+            .values(status={"phase": "Deleting"})
+            .execution_options(synchronize_session=False)
+        )
+        return {"metadata": {"uid": "claim-1"}}
+
+    probe = AsyncMock(side_effect=retiring)
+    monkeypatch.setattr(ws, "inspect_claim", probe)
+    await ws.provision(s, 1, policy, 80)
+    probe.assert_awaited_once()
+    assert not await s.get(ws.Binding, (1, 7))
 
 
 @pytest.mark.asyncio

@@ -221,11 +221,13 @@ async def delete_gpu_instance_persistent_volume(
         await GPUInstancePersistentVolume.one_by_id(
             session=session,
             id=id,
+            for_update=True,
+            refresh=True,
         ),
         ctx,
     )
 
-    if await protected(session, ret):
+    if await protected(session, ret, lock=True):
         raise ConflictException(
             message="Personal workspaces cannot be deleted individually"
         )
