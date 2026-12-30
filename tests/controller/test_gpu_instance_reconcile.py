@@ -90,12 +90,13 @@ class FakeOps:
         return False
 
 
-def _read(phase, **status):
+def _read(phase, *, resource_version=None, **status):
     return {
         "metadata": {
             "namespace": NAMESPACE,
             "name": "gi-1",
             "labels": {"gpustack.ai/instance-id": "1"},
+            "resourceVersion": resource_version,
         },
         "spec": {
             "image": "busybox",
@@ -383,11 +384,13 @@ async def test_starting_rebuilds_when_cr_absent(engine, controller):
 @pytest.mark.asyncio
 async def test_starting_holds_while_worker_still_stopped(engine, controller):
     await _seed(engine, phase=GPUInstancePhase.STARTING)
-    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.STOPPED)))
+    read = _read(GPUInstancePhase.STOPPED, resource_version="1")
+    ops = _with_ops(controller, FakeOps(read_return=read))
 
     await controller._reconcile_instance(1, {})
 
-    ops.start_instance.assert_awaited_once()  # un-stop patch issued
+    ops.start_instance.assert_awaited_once()
+    assert ops.start_instance.await_args.kwargs["resource_version"] == "1"
     assert _requeued(controller) == 1
     # Held at Starting (worker has not left Stopped yet) — not reverted.
     assert (await _get(engine)).status.phase == GPUInstancePhase.STARTING
@@ -411,7 +414,8 @@ async def test_start_failure_message_is_stable_across_errors(engine, controller)
     # Same backoff guard as stop/delete: the un-stop retry message stays stable
     # so repeat failures dedup instead of self-publishing past the backoff.
     await _seed(engine, phase=GPUInstancePhase.STARTING)
-    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.STOPPED)))
+    read = _read(GPUInstancePhase.STOPPED, resource_version="1")
+    ops = _with_ops(controller, FakeOps(read_return=read))
 
     ops.start_instance = AsyncMock(side_effect=RuntimeError("boom-1"))
     with pytest.raises(RuntimeError):
@@ -434,7 +438,8 @@ async def test_starting_reapplies_spec_on_resume(engine, controller):
     # the edit takes effect instead of silently no-op-ing.
     spec = GPUInstanceSpec(type_="gpu", image="busybox:edited")
     await _seed(engine, phase=GPUInstancePhase.STARTING, spec=spec)
-    ops = _with_ops(controller, FakeOps(read_return=_read(GPUInstancePhase.STOPPED)))
+    read = _read(GPUInstancePhase.STOPPED, resource_version="1")
+    ops = _with_ops(controller, FakeOps(read_return=read))
 
     await controller._reconcile_instance(1, {})
 

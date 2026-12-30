@@ -32,7 +32,7 @@ Route → target phase:
 
 from contextlib import asynccontextmanager
 from decimal import DecimalException, Inexact, localcontext
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Annotated, Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, Header
@@ -351,13 +351,15 @@ async def start_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     id: int,
+    run_id: Annotated[Optional[str], Body(embed=True, alias="runId")] = None,
 ):
-    """Mark the instance for starting."""
+    """Start from the confirmed stopped run when the caller supplies its ID."""
     return await _transition_to_phase(
         session,
         ctx,
         id,
         action="start",
+        expected_run=run_id,
         target_phase=GPUInstancePhase.STARTING,
         fail_message="Failed to start GPU instance",
     )
@@ -878,6 +880,11 @@ async def _transition_to_phase(
                 ),
             )
     elif action == "start":
+        if expected_run is not None and expected_run != ret.run_id:
+            raise ConflictException(
+                message="Run changed. Refresh before starting.",
+                details={"code": "instance_run_mismatch"},
+            )
         if current_phase not in _START_ALLOWED_FROM:
             raise InvalidException(
                 message=(
@@ -903,6 +910,9 @@ async def _transition_to_phase(
     source = _build_update_phase_source(ret, target_phase)
     if action == "start":
         source["run_id"] = uuid4().hex
+        source["status"].start_source_run_id = (
+            ret.status.start_source_run_id or ret.run_id
+        )
         if managed_id and ret.spec.volume.persistent_template:
             name = ret.spec.volume.persistent_template.name
             source["spec"] = ret.spec.model_copy(

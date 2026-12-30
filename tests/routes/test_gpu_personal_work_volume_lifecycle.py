@@ -763,6 +763,13 @@ async def test_cancel_withdrawn_launch_and_reject_foreign_worker_run(platform):
     await call(a, "PUT", url + "/stop", 202, json={"runId": new["runId"]})
     await ctl._reconcile_instance(inst["id"], {})
     assert (await call(a, "GET", url))["status"]["phase"] == "Stopped"
+    evidence = workspaces.configured().directory / f"7-{alice}-{proof.volume_id}.json"
+    evidence.touch(mode=0o640)
+    evidence.write_text(proof.model_dump_json())
+    await call(a, "PUT", url + "/start", 202)
+    for _ in range(2):
+        await ctl._reconcile_instance(inst["id"], {})
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
 
 
 @pytest.mark.asyncio
@@ -780,6 +787,14 @@ async def test_operator_stop_after_dispatch_is_not_replayed(platform, revoke):
     for _ in range(2):
         await ctl._reconcile_instance(inst["id"], {})
     launch = await call(a, "PUT", url + "/start", 202)
+    old_run = next(
+        v for v in rows[key]["spec"]["env"] if v["name"] == "GPUSTACK_RUN_ID"
+    )
+    old_run["value"] = uuid4().hex
+    unrelated = deepcopy(rows[key])
+    await ctl._reconcile_instance(inst["id"], {})
+    assert rows[key] == unrelated
+    old_run["value"] = inst["runId"]
     await ctl._reconcile_instance(inst["id"], {})
     assert (await call(a, "GET", url))["status"]["phase"] == "Starting"
     assert {"name": "GPUSTACK_RUN_ID", "value": launch["runId"]} in rows[key]["spec"][
@@ -891,6 +906,69 @@ async def unmanaged(platform, monkeypatch, *, persistent=False):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("persistent", [False, True])
+async def test_stop_does_not_adopt_an_older_stopped_run(
+    platform, monkeypatch, persistent
+):
+    a, _, old, url, reconcile, worker = await unmanaged(
+        platform, monkeypatch, persistent=persistent
+    )
+    stale = deepcopy(worker())
+    launch = await call(a, "PUT", url + "/start", 202, json={"runId": old["runId"]})
+    await reconcile(2)
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+    current = deepcopy(worker())
+    await call(a, "PUT", url + "/stop", 202, json={"runId": launch["runId"]})
+
+    # Even a fresh worker revision can carry the wrong stopped launch.
+    version = int(current["metadata"]["resourceVersion"])
+    stale["metadata"]["resourceVersion"] = str(version + 1)
+    worker().update(deepcopy(stale))
+    await reconcile(2)
+    held = await call(a, "GET", url)
+    assert held["status"]["phase"] == "Stopping"
+    assert not held["status"].get("startSourceRunId")
+    assert worker() == stale
+
+    current["metadata"]["resourceVersion"] = str(version + 2)
+    worker().update(current)
+    await reconcile(2)
+    stopped = await call(a, "GET", url)
+    assert stopped["status"]["phase"] == "Stopped"
+    assert stopped["runId"] == launch["runId"]
+    await call(a, "PUT", url + "/start", 202, json={"runId": launch["runId"]})
+    await reconcile(2)
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+
+
+@pytest.mark.asyncio
+async def test_restart_requires_the_confirmed_stopped_run_when_supplied(
+    platform, monkeypatch
+):
+    a, b, old, url, reconcile, worker = await unmanaged(platform, monkeypatch)
+    # Legacy clients may restart without a request body.
+    newer = await call(a, "PUT", url + "/start", 202)
+    await reconcile(2)
+    expected = {"runId": newer["runId"]}
+    await call(a, "PUT", url + "/stop", 202, json=expected)
+    await reconcile(2)
+    stopped = await call(a, "GET", url)
+    assert stopped["status"]["phase"] == "Stopped"
+    stopped_worker = deepcopy(worker())
+
+    await call(b, "PUT", url + "/start", 403, json=expected)
+    conflict = await call(a, "PUT", url + "/start", 409, json={"runId": old["runId"]})
+    assert conflict["details"] == {"code": "instance_run_mismatch"}
+    assert await call(a, "GET", url) == stopped
+    assert worker() == stopped_worker
+
+    started = await call(a, "PUT", url + "/start", 202, json=expected)
+    assert started["runId"] != newer["runId"]
+    await reconcile(2)
+    assert (await call(a, "GET", url))["status"]["phase"] == "Ready"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
 async def test_delete_requires_current_quoted_run(platform, monkeypatch, persistent):
     a, b, old, url, reconcile, worker = await unmanaged(
         platform, monkeypatch, persistent=persistent
@@ -926,8 +1004,13 @@ async def test_delete_requires_current_quoted_run(platform, monkeypatch, persist
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [True, False])
 async def test_ephemeral_start_does_not_override_stop(platform, monkeypatch, cancel):
-    a, _, _, url, reconcile, worker = await unmanaged(platform, monkeypatch)
+    a, _, old, url, reconcile, worker = await unmanaged(platform, monkeypatch)
     run = await call(a, "PUT", url + "/start", 202)
+    worker()["metadata"]["labels"]["gpustack.ai/run-id"] = uuid4().hex
+    unrelated = deepcopy(worker())
+    await reconcile()
+    assert worker() == unrelated
+    worker()["metadata"]["labels"]["gpustack.ai/run-id"] = old["runId"]
     await reconcile()
     assert not worker()["spec"]["stop"]
     assert (await call(a, "GET", url))["status"]["phase"] == "Starting"

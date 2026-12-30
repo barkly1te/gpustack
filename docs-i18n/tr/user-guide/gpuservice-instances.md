@@ -231,6 +231,8 @@ Bir örneği silmek ve tüm kaynaklarını serbest bırakmak için `Delete` seç
 
 Durdurma onayı sırasında görülen `runId` değerini `PUT /v2/gpu-instances/{id}/stop` isteğinin JSON gövdesine ekleyin. Eksik veya eski değer 409 yanıtı verir. Listeyi yenileyip tekrar onaylayın. Kota doğrulamasının süresi dolsa da başlatma iptal edilebilir.
 
+Yeniden başlatırken durdurulmuş çalıştırmanın onaylanan `runId` değerini `PUT /v2/gpu-instances/{id}/start` isteğinin JSON gövdesine ekleyin. Eski bir kimlik 409 yanıtı verir. Eski istemciler gövde göndermeden başlatmaya devam edebilir.
+
 Tüm disk türlerinde `DELETE /v2/gpu-instances/{id}` isteğine onaylanan `runId` değerini çift tırnak içinde taşıyan tek bir `If-Match` başlığı ekleyin. Örnek başlık `If-Match: "ae124f97096f4b499af605aa4909c98b"` şeklindedir. Eksik, hatalı, yinelenen veya eski değer 409 yanıtı verir. Verileri yenileyip silme işlemini yeniden onaylayın. Yeni sunucuda silmeyi etkinleştirmeden önce yönetim panelini, çalışma alanını ve API istemcilerini güncelleyin.
 
 Geçici disklerde Worker, çalıştırma kimliğini `gpustack.ai/run-id` etiketine kaydeder. Konteynerin ortam değişkenleri aynı kalır. Kalıcı birimlerde bağlama yolu durdurma sonrasında da korunur. `volumeMount` değişikliği 422 yanıtı verir.

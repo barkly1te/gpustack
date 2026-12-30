@@ -563,6 +563,9 @@ class GPUInstanceStatus(BaseModel):
     Optional message providing additional details about the current phase of the GPU instance.
     """
 
+    start_source_run_id: Optional[str] = None
+    """The stopped run from which the current start was accepted."""
+
     node_name: Optional[str] = None
     """
     The name of the Kubernetes node where the GPU instance is running.
@@ -929,6 +932,8 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
         (authoritative), so callers don't stamp it separately.
         """
         payload = dict(downstream.get("status") or {})
+        payload.pop("startSourceRunId", None)
+        payload.pop("start_source_run_id", None)
         namespace = (downstream.get("metadata") or {}).get("namespace")
         if namespace is not None:
             payload["namespace"] = namespace

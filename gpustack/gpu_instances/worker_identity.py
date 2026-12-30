@@ -1,7 +1,10 @@
 """Fence retries against the durable database identity and the current launch."""
 
+from typing import Optional
+
 from gpustack.schemas.gpu_instances import (
     GPUInstance,
+    GPUInstancePhase,
     KUBERES_INSTANCE_ID_LABEL,
     KUBERES_RUN_ID_LABEL,
 )
@@ -12,7 +15,12 @@ def retained(row: GPUInstance) -> bool:
 
 
 def matches(
-    row: GPUInstance, obj: dict, *, stopped_source=False, observing=False
+    row: GPUInstance,
+    obj: dict,
+    *,
+    stopped_source=False,
+    observing=False,
+    source_run_id: Optional[str] = None,
 ) -> bool:
     """A stopped source may predate run identity or a stopped-only image edit."""
     metadata = obj.get("metadata") or {}
@@ -61,8 +69,43 @@ def matches(
             return True
         return stopped_source and (stopped or row.is_stopping() or row.is_deleting())
     if stopped:
-        run = actual.get("GPUSTACK_RUN_ID")
-        if row.is_starting() and (not run or run == row.run_id):
+        if not _matches_stopped_run(row, actual.get("GPUSTACK_RUN_ID"), source_run_id):
             return False
         expected.pop("GPUSTACK_RUN_ID")
     return all(actual.get(k) == v for k, v in expected.items())
+
+
+def _matches_stopped_run(
+    row: GPUInstance, actual: Optional[str], source: Optional[str]
+) -> bool:
+    """Only a pending restart can authorize a different stopped run."""
+    if row.is_starting() or source is not None:
+        return bool(source and source != row.run_id and actual == source)
+    return row.is_deleting() or actual == row.run_id
+
+
+def matches_start_source(row: GPUInstance, obj: dict) -> bool:
+    """Check a completed stop before dispatching or withdrawing a start."""
+    return bool(
+        (obj.get("metadata") or {}).get("resourceVersion")
+        and (obj.get("spec") or {}).get("stop") is True
+        and (obj.get("status") or {}).get("phase") == GPUInstancePhase.STOPPED
+        and matches(
+            row, obj, stopped_source=True, source_run_id=row.status.start_source_run_id
+        )
+    )
+
+
+def stopped_run(row: GPUInstance, obj: dict) -> Optional[str]:
+    """Read the run from a worker whose stopped identity has been verified."""
+    if retained(row):
+        return next(
+            (
+                env.get("value")
+                for env in obj["spec"].get("env", []) or []
+                if env.get("name") == "GPUSTACK_RUN_ID"
+            ),
+            None,
+        )
+    labels = (obj.get("metadata") or {}).get("labels") or {}
+    return labels.get(KUBERES_RUN_ID_LABEL)

@@ -949,11 +949,7 @@ class GPUInstanceController:
             return
         if await self._observe_dispatched_launch(session, fresh, read):
             return
-        if (
-            not read.get("spec", {}).get("stop")
-            or fresh.merge_from_kuberes(read).phase != self.PHASE_STOPPED
-            or not worker_identity.matches(fresh, read, stopped_source=True)
-        ):
+        if not worker_identity.matches_start_source(fresh, read):
             await self._identity_hold(session, fresh)
             return
         try:
@@ -998,16 +994,28 @@ class GPUInstanceController:
         await session.refresh(fresh, with_for_update=True)
         if not fresh.is_stopping() or fresh.run_id != run:
             return
-        if not worker_identity.matches(fresh, read, stopped_source=True):
+        source = fresh.status.start_source_run_id
+        if not (
+            worker_identity.matches(fresh, read, stopped_source=source is None)
+            or (source and worker_identity.matches_start_source(fresh, read))
+        ):
             await self._identity_hold(session, fresh)
             return
-        worker_phase = fresh.merge_from_kuberes(read).phase
+        observed = fresh.merge_from_kuberes(read)
         # A newly accepted start can still expose the previous Stopped status.
         if (
-            worker_phase in (self.PHASE_STOPPED, self.PHASE_STOPPING)
+            observed.phase in (self.PHASE_STOPPED, self.PHASE_STOPPING)
             and read.get("spec", {}).get("stop") is True
         ):
-            await self._db_update_instance_status(session, fresh, read)
+            if (
+                observed.phase == self.PHASE_STOPPED
+                and source
+                and worker_identity.stopped_run(fresh, read) == source
+            ):
+                observed.start_source_run_id = source
+            await self._write_status(
+                session, fresh, observed, requeue_if_transitioning=True
+            )
             return
         # Worker has not begun stopping yet — (re)issue the stop patch.
         try:

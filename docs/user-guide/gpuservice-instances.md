@@ -239,6 +239,10 @@ When confirming a stop, send the displayed `runId` in the JSON body of
 `PUT /v2/gpu-instances/{id}/stop`. Missing or stale IDs return HTTP 409.
 Refresh and confirm again. A start can be cancelled even if its quota evidence expires.
 
+When restarting, send the confirmed stopped `runId` in the JSON body of
+`PUT /v2/gpu-instances/{id}/start`. A stale ID returns HTTP 409. Older
+clients can continue to start without a request body.
+
 For `DELETE /v2/gpu-instances/{id}`, send the confirmed `runId` in a single
 `If-Match` header, including double quotes, for example
 `If-Match: "ae124f97096f4b499af605aa4909c98b"`. This applies to all disk types.
