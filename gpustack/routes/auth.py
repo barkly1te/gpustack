@@ -25,7 +25,9 @@ from gpustack.api.exceptions import (
     PreconditionFailedException,
 )
 from gpustack.schemas.users import UpdatePassword
-from gpustack.schemas.principals import PrincipalType
+from gpustack.gpu_instances.workspaces import reserve_on_signup
+from gpustack.schemas.principals import PrincipalType, is_user_name_conflict
+from sqlalchemy.exc import IntegrityError
 from gpustack.schemas.request_priority_classes import default_request_priority_class
 from gpustack.schemas.users import User, AuthProviderEnum
 from gpustack.security import JWTManager, session_revocation_key
@@ -455,7 +457,8 @@ async def _resolve_external_user(
     leak that to an unauthenticated caller.
     """
     user = await User.first_by_fields(
-        session=session, fields={"name": username, "kind": PrincipalType.USER}
+        session=session,
+        fields={"name": username, "kind": PrincipalType.USER, "deleted_at": None},
     )
     if user and user.source != expected_source:
         raise ConflictException(
@@ -503,7 +506,22 @@ async def _resolve_or_provision_external_user(
         source=expected_source,
         request_priority_class_id=default_class.id if default_class else None,
     )
-    return await User.create(session, user_info)
+    try:
+        user = await User.create(session, user_info, auto_commit=False)
+        await reserve_on_signup(session, user)
+        await session.commit()
+        await session.refresh(user)
+        return user
+    except IntegrityError as exc:
+        await session.rollback()
+        if is_user_name_conflict(exc):
+            winner = await _resolve_external_user(session, username, expected_source)
+            if winner is not None:
+                return winner
+        raise
+    except Exception:
+        await session.rollback()
+        raise
 
 
 def _saml_response_signature_kinds(xml_bytes: bytes) -> "tuple[bool, bool]":

@@ -34,6 +34,7 @@ from enum import Enum
 from typing import ClassVar, List, Optional, TYPE_CHECKING
 
 from sqlalchemy import BigInteger, Enum as SQLEnum, String, Text, text
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import (
     Column,
     Field,
@@ -434,18 +435,21 @@ class Principal(PrincipalBase, BaseModelMixin, table=True):
             'name',
             unique=True,
             postgresql_where=text("kind = 'USER' AND deleted_at IS NULL"),
+            sqlite_where=text("kind = 'USER' AND deleted_at IS NULL"),
         ),
         Index(
             'uix_principals_org_name',
             'name',
             unique=True,
             postgresql_where=text("kind = 'ORG' AND deleted_at IS NULL"),
+            sqlite_where=text("kind = 'ORG' AND deleted_at IS NULL"),
         ),
         Index(
             'uix_principals_group_name',
             'name',
             unique=True,
             postgresql_where=text("kind = 'GROUP' AND deleted_at IS NULL"),
+            sqlite_where=text("kind = 'GROUP' AND deleted_at IS NULL"),
         ),
     )
 
@@ -491,6 +495,26 @@ class Principal(PrincipalBase, BaseModelMixin, table=True):
             "lazy": "noload",
             "foreign_keys": "[ApiKey.user_id]",
         },
+    )
+
+
+def is_user_name_conflict(exc: IntegrityError) -> bool:
+    """Match the active USER name constraint without consuming unrelated errors."""
+    orig = exc.orig
+    for cause in (orig, getattr(orig, "__cause__", None)):
+        diag = getattr(cause, "diag", None)
+        if (
+            getattr(diag, "constraint_name", None)
+            or getattr(cause, "constraint_name", None)
+        ) == "uix_principals_user_name":
+            return True
+    args = getattr(orig, "args", ())
+    if len(args) == 2 and args[0] == 1062:
+        key = str(args[1]).rsplit(" for key ", 1)[-1].strip("'").rsplit(".", 1)[-1]
+        return key == "uix_principals_active_user_name"
+    return (
+        getattr(orig, "sqlite_errorname", None) == "SQLITE_CONSTRAINT_UNIQUE"
+        and str(orig) == "UNIQUE constraint failed: principals.name"
     )
 
 

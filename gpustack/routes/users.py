@@ -4,6 +4,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 from sqlmodel import select
 
@@ -25,6 +26,7 @@ from gpustack.schemas.principals import (
     PrincipalType,
     RequestPriorityPolicyEnum,
     get_platform_principal_id,
+    is_user_name_conflict,
 )
 from gpustack.schemas.request_priority_classes import (
     lock_request_priority_class,
@@ -262,7 +264,15 @@ async def create_user(session: SessionDep, user_in: UserCreate):
 
         await session.commit()
         await session.refresh(user)
+    except IntegrityError as e:
+        await session.rollback()
+        if is_user_name_conflict(e):
+            raise AlreadyExistsException(
+                message=f"User with name '{user_in.username}' already exists."
+            ) from e
+        raise InternalServerErrorException(message="Failed to create user") from e
     except Exception as e:
+        await session.rollback()
         raise InternalServerErrorException(message=f"Failed to create user: {e}")
 
     return await _to_user_public(session, user)
