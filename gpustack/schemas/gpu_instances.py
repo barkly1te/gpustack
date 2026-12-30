@@ -10,7 +10,7 @@ from pydantic import (
     model_validator,
     Field as PField,
 )
-from sqlalchemy import UniqueConstraint, Column, Integer, ForeignKey
+from sqlalchemy import BigInteger, JSON, UniqueConstraint, Column, Integer, ForeignKey
 from sqlmodel import SQLModel, Field
 
 from gpustack.mixins import BaseModelMixin
@@ -20,6 +20,7 @@ from gpustack.schemas.common import (
     ListParams,
     PublicFields,
     PaginatedList,
+    UTCDateTime,
 )
 from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolumeSpec,
@@ -933,6 +934,31 @@ class GPUInstance(GPUInstanceBase, BaseModelMixin, table=True):
         if namespace is not None:
             payload["namespace"] = namespace
         return GPUInstanceStatus.model_validate(payload)
+
+
+class GPUInstanceVersion(SQLModel, table=True):
+    """One private request and last verified head, separate from instance events."""
+
+    __tablename__ = "gpu_instance_versions"
+    instance_id: int = Field(
+        foreign_key="gpu_instances.id",
+        ondelete="CASCADE",
+        primary_key=True,
+        sa_column_kwargs={"autoincrement": False},
+    )
+    cluster_id: int
+    owner_principal_id: int
+    environment_id: str = Field(max_length=32)
+    run_id: str = Field(max_length=32)
+    request_id: str = Field(max_length=32)
+    version: int = Field(sa_type=BigInteger)
+    base_digest: str = Field(max_length=71)
+    architecture: str = Field(max_length=16)
+    parent_digest: Optional[str] = Field(default=None, max_length=71)
+    save_state: str = Field(max_length=16)
+    error_code: Optional[str] = Field(default=None, max_length=16)
+    head: Optional[dict] = Field(default=None, sa_type=JSON)
+    confirmed_at: Optional[datetime] = Field(default=None, sa_type=UTCDateTime)
 
 
 class GPUInstanceUpdate(GPUInstanceBase):

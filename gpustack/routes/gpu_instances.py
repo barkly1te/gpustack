@@ -35,7 +35,7 @@ from decimal import DecimalException, Inexact, localcontext
 from typing import Annotated, Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, Header
+from fastapi import APIRouter, Body, Depends, Header, Response
 from kubernetes.utils import parse_quantity
 from sqlmodel import select
 from starlette.responses import StreamingResponse
@@ -56,7 +56,7 @@ from gpustack.api.tenant import (
     assert_org_owned_writable,
     validate_owner_principal,
 )
-from gpustack.gpu_instances import system_disk, validate_k8s_object_name
+from gpustack.gpu_instances import system_disk, validate_k8s_object_name, versions
 from gpustack.gpu_instances.workspace_gate import enforce
 from gpustack.gpu_instances.workspace_retention import (
     legacy_release,
@@ -92,7 +92,7 @@ from gpustack.schemas.gpu_instances import (
     GPUInstanceVolume,
 )
 from gpustack.schemas.gpu_instance_types import GPUInstanceTypePublic
-from gpustack.schemas.principals import platform_principal_id
+from gpustack.schemas.principals import PrincipalType, platform_principal_id
 from gpustack.server.bus import EventType
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep, require_expected_actor
@@ -173,6 +173,22 @@ async def get_gpu_instance(
             ctx,
         ),
     )
+
+
+@router.get("/{id}/environment-version")
+async def get_environment_version(
+    session: SessionDep, ctx: TenantContextDep, id: int, response: Response
+) -> versions.VersionSummary:
+    row = ensure_visible(await GPUInstance.one_by_id(session, id, refresh=True), ctx)
+    owner = row.owner_principal_id if ctx.current_is_personal_scope else row.creator_id
+    if (
+        row.deleted_at
+        or ctx.user.kind != PrincipalType.USER
+        or not (bypass_tenant_filter(ctx) or owner == ctx.user.id)
+    ):
+        raise NotFoundException(message="GPU instance not found")
+    response.headers["Cache-Control"] = "private, no-store"
+    return await versions.summary(session, row)
 
 
 @router.post(
