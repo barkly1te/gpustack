@@ -15,7 +15,7 @@ from .cluster_apis_util import (
 )
 
 from gpustack.k8s.pod_security import NAMESPACE_LABELS
-from gpustack.schemas.gpu_instances import KUBERES_RUN_ID_LABEL
+from gpustack.schemas.gpu_instances import GPUInstanceResources, KUBERES_RUN_ID_LABEL
 
 logger = logging.getLogger(__name__)
 
@@ -847,6 +847,17 @@ class ClusterOps:
         """
         return await self._read(_INSTANCE, name)
 
+    async def read_instance_pod(self, name: str) -> Optional[dict]:
+        try:
+            pod = await client.CoreV1Api(self.api_client).read_namespaced_pod(
+                name=name, namespace=self.org_namespace
+            )
+            return self.api_client.sanitize_for_serialization(pod)
+        except client.exceptions.ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+
     async def create_instance(self, body: dict, ignore_existed: bool = True) -> dict:
         """
         Create the instance in the cluster from a full CR body
@@ -890,6 +901,12 @@ class ClusterOps:
         instance is gone.
         """
         body = {**spec, "stop": False} if spec is not None else {"stop": False}
+        if spec and "type" in spec:
+            # Clear resource fields omitted by the full spec update.
+            defaults = GPUInstanceResources().model_dump(
+                by_alias=True, exclude={"local_storage"}
+            )
+            body["resources"] = defaults | (spec.get("resources") or {})
         return await self._patch_spec(
             _INSTANCE, name, body, resource_version=resource_version, run_id=run_id
         )

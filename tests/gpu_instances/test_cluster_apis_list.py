@@ -944,3 +944,15 @@ async def test_delete_reraises_other_api_errors(monkeypatch, ops):
 
     with pytest.raises(client.exceptions.ApiException):
         await ops._delete(_INSTANCE_TYPE, "denied")
+
+
+@pytest.mark.asyncio
+async def test_resume_replaces_resources(ops, monkeypatch):
+    patch = AsyncMock()
+    monkeypatch.setattr(ops, "_patch_spec", patch)
+    await ops.start_instance(
+        "work", {"type": "gpu", "resources": {"accelerator": "2", "cpu": "16"}}
+    )
+    values = patch.await_args.args[2]["resources"]
+    assert values["cpu"] == "16" and values["ram"] is None
+    assert values["acceleratorSlicedMemoryPercentage"] is None

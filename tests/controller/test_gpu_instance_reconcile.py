@@ -1747,3 +1747,22 @@ def test_merge_from_kuberes_drops_the_hold_clocks():
 
     assert merged.unreadable_since is None
     assert merged.deleting_unreachable_since is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", [None, "Starting"])
+async def test_rejected_placement_is_not_queued(engine, controller, phase):
+    from gpustack.gpu_instances.resources import resource_report
+
+    await _seed(engine, phase=phase)
+    read = _read("Stopped", resource_version="1")
+    ops = _with_ops(controller, FakeOps(read_return=read))
+    error = client.exceptions.ApiException(status=422)
+    error.body = '{"message":"spec.resources: no single eligible node: private detail"}'
+    ops.create_instance.side_effect = ops.start_instance.side_effect = error
+    await controller._reconcile_instance(1, {})
+    row = await _get(engine)
+    assert row.is_stopped()
+    report = await resource_report(ops, row)
+    assert report.state == "rejected" and "no single eligible node" in report.reason
+    assert "private detail" not in report.reason

@@ -20,6 +20,7 @@ from gpustack.gpu_instances import gateway_client, worker_identity
 from gpustack.gpu_instances.workspace_gate import enforce
 from gpustack.gpu_instances.workspaces import configured
 from gpustack.gpu_instances.workspace_retention import legacy_release, protected
+from gpustack.gpu_instances.resources import admission_rejection
 from gpustack.gpu_instances.cluster_apis import ClusterOps
 from gpustack.gpu_instances.cluster_apis_util import (
     spec_persistent_volume,
@@ -738,6 +739,8 @@ class GPUInstanceController:
                     "Existing worker instance has a different launch identity"
                 )
         except Exception as e:
+            if reason := admission_rejection(e):
+                raise _InstanceAssetsError(self.PHASE_STOPPED, reason) from e
             logger.exception(f"Failed to create worker-side instance for {fresh.name}")
             raise _InstanceAssetsError(
                 self.PHASE_CREATE_FAILED,
@@ -963,7 +966,18 @@ class GPUInstanceController:
                 run_id=None if worker_identity.retained(fresh) else fresh.run_id,
                 resource_version=read.get("metadata", {}).get("resourceVersion"),
             )
-        except Exception:
+        except Exception as exc:
+            if reason := admission_rejection(exc):
+                await self._write_status(
+                    session,
+                    fresh,
+                    GPUInstanceStatus(
+                        phase=self.PHASE_STOPPED,
+                        phase_message=reason,
+                        namespace=ops.org_namespace,
+                    ),
+                )
+                return
             logger.exception(f"Failed to start worker-side instance for {fresh.name}")
             await self._write_phase_message(
                 session,

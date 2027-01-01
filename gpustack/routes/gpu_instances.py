@@ -35,7 +35,7 @@ from decimal import DecimalException, Inexact, localcontext
 from typing import Annotated, Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, Header
+from fastapi import APIRouter, Body, Depends, Header, Request
 from kubernetes.utils import parse_quantity
 from sqlmodel import select
 from starlette.responses import StreamingResponse
@@ -63,6 +63,9 @@ from gpustack.gpu_instances.workspace_retention import (
     managed_type,
     retaining_edit,
 )
+from gpustack.gpu_instances.cluster_apis import ClusterOps
+from gpustack.gpu_instances.cluster_apis_util import principal_namespace_identifier
+from gpustack.gpu_instances import resources as resource_api
 from gpustack.gpu_instances.placeholders import substitute_generated_placeholders
 from gpustack.routes.gpu_instance_persistent_volumes import resolve_pv_type_for_ctx
 from gpustack.routes.gpu_instances_helper import (
@@ -87,12 +90,13 @@ from gpustack.schemas.gpu_instances import (
     INTERRUPTED_PHASES,
     TRANSITIONING_PHASES,
     GPUInstancePhase,
+    GPUInstanceResources,
     GPUInstanceSpec,
     GPUInstanceStatus,
     GPUInstanceVolume,
 )
 from gpustack.schemas.gpu_instance_types import GPUInstanceTypePublic
-from gpustack.schemas.principals import platform_principal_id
+from gpustack.schemas.principals import Principal, platform_principal_id
 from gpustack.server.bus import EventType
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep, require_expected_actor
@@ -222,6 +226,7 @@ async def create_gpu_instance(
         session,
         cluster_id=create_obj.cluster_id,
         type_name=create_obj.spec.type_,
+        resources=create_obj.spec.resources,
     )
 
     existed = await GPUInstance.exist_by_fields(
@@ -274,6 +279,9 @@ async def update_gpu_instance(
         ctx,
     )
 
+    spec = update_obj.spec
+    if spec and (spec.resources != ret.spec.resources or spec.type_ != ret.spec.type_):
+        await _workload_cluster(session, ctx, ret)
     source = await _build_update_source(session, ctx, update_obj, ret)
     if not source:
         return await _to_public_with_type(session, ret)
@@ -364,6 +372,42 @@ async def start_gpu_instance(
         target_phase=GPUInstancePhase.STARTING,
         fail_message="Failed to start GPU instance",
     )
+
+
+async def _workload_cluster(
+    session: AsyncSession, ctx: TenantContext, instance: GPUInstance
+) -> Cluster:
+    cluster = await Cluster.one_by_id(session, instance.cluster_id)
+    assert_cluster_visible(ctx, cluster)
+    if cluster.deleted_at:
+        raise NotFoundException(message="Cluster not found")
+    assert_cluster_gpu_service(cluster)
+    return cluster
+
+
+async def _workload_ops(
+    request: Request, session: AsyncSession, ctx: TenantContext, instance: GPUInstance
+) -> ClusterOps:
+    cluster = await _workload_cluster(session, ctx, instance)
+    principal = await Principal.one_by_id(session, instance.owner_principal_id)
+    if not principal:
+        raise NotFoundException(message="GPU instance unavailable")
+    return ClusterOps(
+        server_api_port=request.app.state.server_config.get_api_port(),
+        cluster_id=cluster.id,
+        cluster_registration_token=cluster.registration_token,
+        cluster_owner_principal_identifier=principal_namespace_identifier(principal),
+    )
+
+
+@router.get("/{id}/resources", response_model=resource_api.ResourceReport)
+async def get_instance_resources(
+    request: Request, session: SessionDep, ctx: TenantContextDep, id: int
+) -> resource_api.ResourceReport:
+    instance = ensure_visible(await GPUInstance.one_by_id(session, id), ctx)
+    async with await _workload_ops(request, session, ctx, instance) as ops:
+        report = await resource_api.resource_report(ops, instance)
+        return report.model_copy(update={"run_id": instance.run_id})
 
 
 def ensure_visible(obj: GPUInstance, ctx: TenantContext) -> GPUInstance:
@@ -560,6 +604,7 @@ async def _resolve_type_snapshot(
     *,
     cluster_id: Optional[int],
     type_name: str,
+    resources: Optional[GPUInstanceResources] = None,
 ) -> str:
     """Resolve ``spec.type_`` to the persisted instance type's snapshot.
 
@@ -584,6 +629,7 @@ async def _resolve_type_snapshot(
                 f"GPU instance type '{type_name}' not found in " f"cluster {cluster_id}"
             ),
         )
+    resource_api.validate_resources(resources, row.spec)
     return row.snapshot
 
 
@@ -801,18 +847,17 @@ async def _build_update_source(
         substitute_generated_placeholders(new_spec)
         source["spec"] = new_spec
         source["persistent_volume_id"] = existing_obj.persistent_volume_id
-        # Re-stamp the type snapshot ONLY when the referenced type changed. An
-        # edit to any other field (image, resources, volume) keeps the original
-        # pinned snapshot, so an unrelated edit neither rebinds the instance's
-        # recorded type nor fails when that type has since been removed. The
-        # cluster is immutable post-create; a now-missing new type is rejected,
-        # same as at create.
-        if new_spec.type_ != existing_obj.spec.type_:
-            source["type_snapshot"] = await _resolve_type_snapshot(
+        # Resource edits recheck entitlements. Only type changes repin the snapshot.
+        type_changed = new_spec.type_ != existing_obj.spec.type_
+        if type_changed or new_spec.resources != existing_obj.spec.resources:
+            snapshot = await _resolve_type_snapshot(
                 session,
                 cluster_id=existing_obj.cluster_id,
                 type_name=new_spec.type_,
+                resources=new_spec.resources,
             )
+            if type_changed:
+                source["type_snapshot"] = snapshot
 
     return source
 
