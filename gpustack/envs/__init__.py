@@ -345,6 +345,12 @@ GPU_INSTANCE_TRANSITIONING_REQUEUE_INTERVAL = int(
 GPU_INSTANCE_READY_SWEEP_INTERVAL = int(
     os.getenv("GPUSTACK_GPU_INSTANCE_READY_SWEEP_INTERVAL", 0)
 )  # in seconds
+
+# Advance notice for record-only reviews; does not enable reclamation.
+GPU_INSTANCE_IDLE_WARNING_MINUTES = int(
+    os.getenv("GPUSTACK_GPU_INSTANCE_IDLE_WARNING_MINUTES", 15)
+)
+
 # How long a not-yet-Ready GPU instance may stay Unknown because its worker-side
 # CR is unreadable, before the controller settles it to Stopped.
 #

@@ -275,7 +275,7 @@ def test_single_head_includes_personal_bindings_after_v24():
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
     head = scripts.get_current_head()
-    assert head == "d88e5f7102a9"
+    assert scripts.get_revision(head).down_revision == "d88e5f7102a9"
     assert scripts.get_revision("d88e5f7102a9").down_revision == "bd310daa1874"
     assert scripts.get_revision("bd310daa1874").down_revision == "9320a8c533c1"
     assert scripts.get_revision("9320a8c533c1").down_revision == "7db18c6f235a"

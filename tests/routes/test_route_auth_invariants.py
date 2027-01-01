@@ -214,6 +214,8 @@ HANDLER_AUTHORIZED_OR_USER_WRITE_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
         ("DELETE", "/v2/gpu-instances/{id}"),
         ("PUT", "/v2/gpu-instances/{id}/start"),
         ("PUT", "/v2/gpu-instances/{id}/stop"),
+        ("PUT", "/v2/gpu-instances/{id}/idle/acknowledge"),
+        ("PUT", "/v2/gpu-instances/{id}/idle/continue"),
     }
 )
 

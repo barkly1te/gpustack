@@ -10,7 +10,7 @@ from pydantic import (
     model_validator,
     Field as PField,
 )
-from sqlalchemy import UniqueConstraint, Column, Integer, ForeignKey
+from sqlalchemy import JSON, UniqueConstraint, Column, Integer, ForeignKey
 from sqlmodel import SQLModel, Field
 
 from gpustack.mixins import BaseModelMixin
@@ -1067,3 +1067,17 @@ class GPUInstanceListParams(ListParams):
 
 
 GPUInstancesPublic = PaginatedList[GPUInstancePublic]
+
+
+class GPUInstanceIdleRecord(SQLModel, table=True):
+    """Private per-instance checkpoint, separate from editable and watched fields."""
+
+    __tablename__ = "gpu_instance_idle_records"
+    instance_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("gpu_instances.id", ondelete="CASCADE"),
+            primary_key=True,
+        )
+    )
+    payload: dict = Field(sa_column=Column(JSON, nullable=False))
