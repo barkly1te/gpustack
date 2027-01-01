@@ -86,6 +86,7 @@ from gpustack.server.cache import (
 from gpustack.mixins.active_record import register_post_commit_hook
 from gpustack.server.bus import Event
 from gpustack.server.db import async_session
+from gpustack.server.principal_removal import ensure_principal_removable
 from gpustack.server.cache_services import (
     report_cache_warnings,
     resolve_instance_cache_config_safe,
@@ -252,6 +253,7 @@ class UserService:
             await delete_cache_by_key(self.get_by_username, old_name)
 
     async def delete(self, user: User):
+        await ensure_principal_removable(self.session, user.id, PrincipalType.USER)
         # The keys have to be read before the delete and invalidated by hand:
         # ``Principal.api_keys`` is ``lazy="noload"``, so ``_handle_cascade_delete``
         # sees an empty list and ``ApiKey.delete`` — which would otherwise drop

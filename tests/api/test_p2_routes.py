@@ -765,3 +765,22 @@ def test_dashboard_scope_non_admin_without_org_blocked():
     ctx = _ctx(current_principal_id=None, org_role=None)
     with pytest.raises(ForbiddenException):
         dashboard_route._resolve_dashboard_scope(ctx)
+
+
+@pytest.mark.asyncio
+async def test_has_resources_returns_shared_blocker_labels(monkeypatch):
+    from gpustack.server.principal_removal import RemovalBlocker
+
+    session = MagicMock()
+    blockers = [
+        RemovalBlocker("gpu_instances", 2),
+        RemovalBlocker("persistent_volumes", 1),
+    ]
+    collect = AsyncMock(return_value=blockers)
+    monkeypatch.setattr(organizations_route, "collect_principal_blockers", collect)
+
+    assert await organizations_route._has_resources(session, 10) == [
+        "gpu_instances",
+        "persistent_volumes",
+    ]
+    collect.assert_awaited_once_with(session, 10, PrincipalType.ORG)

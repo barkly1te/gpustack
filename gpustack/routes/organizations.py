@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from sqlmodel import select
 
 from gpustack.server.db import async_session
+from gpustack.server.principal_removal import collect_principal_blockers
 
 from gpustack.api.exceptions import (
     AlreadyExistsException,
@@ -187,59 +188,12 @@ async def _has_resources(session, owner_principal_id: int) -> list[str]:
     check matches the spirit of FK CASCADE — but surfaces the
     conflict so the operator can decide what to do.
     """
-    from gpustack.schemas.api_keys import ApiKey
-    from gpustack.schemas.benchmark import Benchmark
-    from gpustack.schemas.clusters import Cluster, CloudCredential, WorkerPool
-    from gpustack.schemas.inference_backend import InferenceBackend
-    from gpustack.schemas.model_routes import ModelRoute
-    from gpustack.schemas.models import Model, ModelInstance
-
-    blockers: list[str] = []
-    for resource_cls, label in (
-        (ApiKey, "api_keys"),
-        (Model, "models"),
-        (ModelInstance, "model_instances"),
-        (ModelRoute, "model_routes"),
-        (Cluster, "clusters"),
-        (WorkerPool, "worker_pools"),
-        (CloudCredential, "cloud_credentials"),
-        (Benchmark, "benchmarks"),
-        (InferenceBackend, "inference_backends"),
-    ):
-        stmt = (
-            select(resource_cls.id)
-            .where(
-                resource_cls.owner_principal_id == owner_principal_id,
-                resource_cls.deleted_at.is_(None),
-            )
-            .limit(1)
-        )
-        if (await session.exec(stmt)).first() is not None:
-            blockers.append(label)
-
-    # Group memberships into this Org — Group-principals are peer-level
-    # now, but if any are still joined to this Org via an active
-    # ``principal_memberships`` row, surface that to the operator before
-    # the Org is deleted. The grant rows themselves CASCADE on Org
-    # delete, but the Groups don't, so block to make the operator
-    # explicit.
-    from gpustack.schemas.principals import PrincipalMembership
-
-    group_member_stmt = (
-        select(PrincipalMembership.id)
-        .join(Principal, Principal.id == PrincipalMembership.member_principal_id)
-        .where(
-            PrincipalMembership.parent_principal_id == owner_principal_id,
-            PrincipalMembership.deleted_at.is_(None),
-            Principal.kind == PrincipalType.GROUP,
-            Principal.deleted_at.is_(None),
-        )
-        .limit(1)
+    blockers = await collect_principal_blockers(
+        session,
+        owner_principal_id,
+        PrincipalType.ORG,
     )
-    if (await session.exec(group_member_stmt)).first() is not None:
-        blockers.append("user_groups")
-
-    return blockers
+    return [blocker.resource_type for blocker in blockers]
 
 
 # ---- Org directory (slim, non-admin-readable) -------------------------------

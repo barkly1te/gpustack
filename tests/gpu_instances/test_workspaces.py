@@ -793,3 +793,28 @@ def test_request_directory_must_be_separate_and_not_an_alias(tmp_path, monkeypat
         monkeypatch.setenv("GPUSTACK_PERSONAL_WORK_REQUEST_DIR", str(path))
         with pytest.raises(ValueError):
             ws.configured()
+
+
+@pytest.mark.asyncio
+async def test_user_removal_blocks_any_historical_volume(workspace):
+    from gpustack.gpu_instances.workspace_retention import check_user_removal
+
+    s = workspace[0]
+    s.add(
+        ws.Volume(
+            owner_principal_id=1,
+            name="historical-volume",
+            persistent_volume_type_id=999,
+            spec=ws.Spec(type_="old-personal-storage"),
+        )
+    )
+    await s.commit()
+
+    with pytest.raises(ConflictException):
+        await check_user_removal(s, 1)
+    await check_user_removal(s, 2)
+
+    s.add(ws.Binding(owner_principal_id=2, cluster_id=7))
+    await s.commit()
+    with pytest.raises(ConflictException):
+        await check_user_removal(s, 2)
