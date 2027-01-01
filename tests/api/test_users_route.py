@@ -6,7 +6,13 @@ paths. Mock-based per :mod:`tests.api.test_p2_routes`.
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from gpustack.api.exceptions import InternalServerErrorException, InvalidException
+from pydantic import ValidationError
+
+from gpustack.api.exceptions import (
+    ConflictException,
+    InternalServerErrorException,
+    InvalidException,
+)
 from gpustack.routes import users as users_route
 from gpustack.schemas.users import AuthProviderEnum, UserCreate
 
@@ -280,7 +286,7 @@ def test_update_user_rejects_unknown_source_string():
     ``_resolve_external_user`` needs an exact enum match on the next
     login. Pydantic rejects at the schema layer, so a garbage value
     never reaches the DB write."""
-    with pytest.raises(Exception):  # pydantic ValidationError
+    with pytest.raises(ValidationError):
         users_route.UserUpdate(username="alice", source="banana")
 
 
@@ -289,7 +295,7 @@ def test_update_user_rejects_empty_source_string():
     it as "not switching", but the raw wire value would still land
     in the DB as ``""`` if it weren't rejected up front. Enum
     validation refuses it at the schema layer."""
-    with pytest.raises(Exception):  # pydantic ValidationError
+    with pytest.raises(ValidationError):
         users_route.UserUpdate(username="alice", source="")
 
 
@@ -509,3 +515,40 @@ def test_user_list_params_rejects_unknown_sort_field():
 def test_user_list_params_no_sort_by_returns_none():
     params = users_route.UserListParams()
     assert params.order_by is None
+
+
+@pytest.mark.asyncio
+async def test_delete_user_preserves_precheck_http_exception(monkeypatch):
+    session = MagicMock()
+    user = MagicMock(id=42, name="alice")
+    service = MagicMock()
+    service.get_by_id = AsyncMock(return_value=user)
+    service.delete = AsyncMock(
+        side_effect=ConflictException(message="Principal still owns resources")
+    )
+    monkeypatch.setattr(users_route, "UserService", MagicMock(return_value=service))
+    monkeypatch.setattr(
+        users_route, "is_only_admin_user", AsyncMock(return_value=False)
+    )
+
+    with pytest.raises(ConflictException) as excinfo:
+        await users_route.delete_user(session=session, id=42)
+
+    assert "still owns resources" in excinfo.value.message
+
+
+@pytest.mark.asyncio
+async def test_delete_only_admin_user_blocked(monkeypatch):
+    session = MagicMock()
+    user = MagicMock(id=42, name="root", is_admin=True)
+    service = MagicMock()
+    service.get_by_id = AsyncMock(return_value=user)
+    service.delete = AsyncMock()
+    monkeypatch.setattr(users_route, "UserService", MagicMock(return_value=service))
+    monkeypatch.setattr(users_route, "is_only_admin_user", AsyncMock(return_value=True))
+
+    with pytest.raises(ConflictException) as excinfo:
+        await users_route.delete_user(session=session, id=42)
+
+    assert excinfo.value.message == "Cannot delete the only admin user"
+    service.delete.assert_not_called()

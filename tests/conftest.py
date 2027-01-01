@@ -2,12 +2,14 @@
 Ensure the local gpustack package is imported before any installed ones.
 """
 
+import asyncio
 import logging
 import os
 import sys
 from unittest.mock import patch
 
 import pytest
+import pytest_asyncio
 
 # Prepend the repository root to sys.path so that the local gpustack module is used
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -84,3 +86,21 @@ def _disable_live_remote_safetensors_probes():
         side_effect=_local_only_read,
     ):
         yield
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _keep_async_worker_callbacks_progressing():
+    """Keep thread-to-loop callbacks moving while tests await SQLite futures."""
+    stop = asyncio.Event()
+
+    async def heartbeat():
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), 0.01)
+            except TimeoutError:
+                pass
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    yield
+    stop.set()
+    await heartbeat_task

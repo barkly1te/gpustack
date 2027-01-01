@@ -34,18 +34,10 @@ async def check_user_removal(session, owner):
     reserved = await session.scalar(
         select(Binding.cluster_id).where(Binding.owner_principal_id == owner).limit(1)
     )
-    policy = configured()
-    if reserved is not None or (
-        policy
-        and await session.scalar(
-            select(Volume.id)
-            .where(
-                Volume.owner_principal_id == owner,
-                Volume.persistent_volume_type_id == policy.type_id,
-            )
-            .limit(1)
-        )
-    ):
+    volume = await session.scalar(
+        select(Volume.id).where(Volume.owner_principal_id == owner).limit(1)
+    )
+    if reserved is not None or volume is not None:
         raise ConflictException(
             message="Review personal storage before account removal"
         )

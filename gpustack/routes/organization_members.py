@@ -20,8 +20,6 @@ from typing import List, Optional
 
 from fastapi import APIRouter
 from pydantic import BaseModel
-from sqlalchemy import and_, exists, or_
-from sqlalchemy.orm import aliased
 from sqlmodel import select
 
 from gpustack.api.exceptions import (
@@ -40,6 +38,7 @@ from gpustack.schemas.principals import (
     PrincipalType,
 )
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.principal_removal import has_other_effective_owner
 from gpustack.server.services import delete_accessible_model_cache
 
 router = APIRouter()
@@ -129,32 +128,11 @@ async def _has_other_owner(
       it would let the operator demote the last real owner and leave
       the Org effectively ownerless.
     """
-    gm = aliased(PrincipalMembership)
-    stmt = (
-        select(PrincipalMembership.id)
-        .join(Principal, Principal.id == PrincipalMembership.member_principal_id)
-        .where(
-            PrincipalMembership.parent_principal_id == org_principal_id,
-            PrincipalMembership.role == OrgRole.OWNER,
-            PrincipalMembership.member_principal_id != exclude_member_principal_id,
-            PrincipalMembership.deleted_at.is_(None),
-            Principal.deleted_at.is_(None),
-            or_(
-                Principal.kind == PrincipalType.USER,
-                and_(
-                    Principal.kind == PrincipalType.GROUP,
-                    exists(
-                        select(gm.id).where(
-                            gm.parent_principal_id == Principal.id,
-                            gm.deleted_at.is_(None),
-                        )
-                    ),
-                ),
-            ),
-        )
-        .limit(1)
+    return await has_other_effective_owner(
+        session,
+        org_principal_id,
+        exclude_member_principal_id,
     )
-    return (await session.exec(stmt)).first() is not None
 
 
 async def _affected_user_ids(session, members: List[Principal]) -> set[int]:
